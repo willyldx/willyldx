@@ -363,12 +363,14 @@ def year_facts(stats: Stats) -> list[tuple[str, str]]:
         streak_note = "longest run, still going"
     else:
         streak_note = f"still going, longest is {stats.longest_streak}"
+    # Without a private-aware token only public commits are counted: say so.
+    commit = "commit" if stats.source == "viewer" else "public commit"
     return [
         (streak, streak_note),
         (plural(stats.active_days, "active day", "active days"), f"out of the last {len(stats.days)}"),
         (plural(stats.last_week, "contribution", "contributions"), f"this week, usually {spelled(stats.typical_week)}"),
         (
-            plural(stats.commits, "commit", "commits"),
+            plural(stats.commits, commit, f"{commit}s"),
             f"and {plural(stats.pull_requests, 'pull request', 'pull requests')}",
         ),
     ]

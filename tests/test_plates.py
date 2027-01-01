@@ -32,6 +32,7 @@ def shapes() -> dict[str, object]:
         "huge": stats_for(days=[(i * 37) % 400 + 90 for i in range(370)], commits=98765, pull_requests=4321),
         "extreme day": stats_for(days=[3] * 200 + [2600] + [3] * 169),
         "no hours": stats_for(commit_dates=()),
+        "public data": aggregate({**raw(commit_dates=(), commits=0), "source": "public"}, "willyldx", 1, NOW),
         "unknown languages": stats_for(
             languages={"Jupyter Notebook": 9, "Objective-C++": 8, "Common Lisp": 7, "WebAssembly": 1}
         ),
@@ -75,6 +76,10 @@ class Layout(unittest.TestCase):
             starts = [float(x) for x in re.findall(r'd="M([\d.]+) -40', "".join(craft.body))]
             self.assertAlmostEqual(min(starts) - bundle.weight / 2, left[0], places=1)
             self.assertAlmostEqual(max(starts) + bundle.weight / 2, left[1], places=1)
+
+    def test_public_data_is_labelled(self) -> None:
+        self.assertEqual(plates.year_facts(shapes()["public data"])[3][0], "150 public commits")
+        self.assertEqual(plates.year_facts(stats_for())[3][0], "420 commits")
 
     def test_wide_plates_end_on_whole_pixels_in_the_readme(self) -> None:
         for make in MAKERS:

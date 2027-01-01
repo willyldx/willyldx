@@ -159,9 +159,9 @@ class Privacy(unittest.TestCase):
             return io.BytesIO(json.dumps({"errors": [{"type": "ODD", "message": "LEAK_ORG/LEAK_REPO"}]}).encode())
 
         for reply, expected in ((refuse, "HTTP 403"), (quote, "GraphQL ODD")):
-            with mock.patch("urllib.request.urlopen", reply), mock.patch("time.sleep"):
-                with self.assertRaises(TelemetryError) as caught:
-                    telemetry.graphql("token", "query")
+            patched = mock.patch("urllib.request.urlopen", reply)
+            with patched, mock.patch("time.sleep"), self.assertRaises(TelemetryError) as caught:
+                telemetry.graphql("token", "query")
             self.assertEqual(str(caught.exception), expected)
             self.assertTrue(caught.exception.__suppress_context__ or caught.exception.__context__ is None)
 
