@@ -78,6 +78,16 @@ def centre_line(vertices: Sequence[Vertex]) -> str:
     return rail(vertices, 0.0)
 
 
+def shortened(vertices: Sequence[Vertex], by: float) -> list[Vertex]:
+    """The same centre line with `by` px taken off both ends."""
+
+    def moved(end: Vertex, towards: Vertex) -> Vertex:
+        length = math.hypot(towards[0] - end[0], towards[1] - end[1])
+        return (end[0] + (towards[0] - end[0]) * by / length, end[1] + (towards[1] - end[1]) * by / length)
+
+    return [moved(vertices[0], vertices[1]), *vertices[1:-1], moved(vertices[-1], vertices[-2])]
+
+
 def glyph(char: str, x: float, y: float, w: float, h: float, r: float) -> list[list[Vertex]]:
     """Centre lines of one character, in painting order (later strokes sit on top).
 
@@ -101,9 +111,18 @@ def glyph(char: str, x: float, y: float, w: float, h: float, r: float) -> list[l
             [(right, y), (x, y, r), (x, bottom, r), (half, bottom)],
         ],
         "7": [[(x, y), (right, y, r), (right, bottom)]],
+        # Two loops, the upper one tucked behind the lower: a bar inside one tall
+        # loop reads as a zero.
         "8": [
-            [(x, middle), (right, middle)],
-            [(half, y), (right, y, r), (right, bottom, r), (x, bottom, r), (x, y, r), (half + 1, y)],
+            [(half, y), (right, y, r), (right, middle, r), (x, middle, r), (x, y, r), (half + 1, y)],
+            [
+                (half, bottom),
+                (x, bottom, r),
+                (x, middle, r),
+                (right, middle, r),
+                (right, bottom, r),
+                (half - 1, bottom),
+            ],
         ],
         "9": [
             [(right, middle), (x, middle, r), (x, y, r), (half + 1, y)],

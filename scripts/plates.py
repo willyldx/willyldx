@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from linework import Bundle, Vertex, centre_line, glyph, num, polyline, rail, rosette, smoothstep, wave_for
+from linework import Bundle, Vertex, centre_line, glyph, num, polyline, rail, rosette, shortened, smoothstep, wave_for
 from telemetry import Month, Stats
 
 ROLE = "Senior Product Engineer & Systems Builder"
@@ -125,10 +125,14 @@ class Plate:
             self.add(f'<path class="{css}" stroke-width="{num(weight)}" d="{"".join(paths)}"/>')
 
     def strokes(self, strokes: Sequence[Sequence[Vertex]], bundle: Bundle, hot: int | None = None) -> None:
-        """Paint centre lines as rails; each stroke first clears the paper below it."""
+        """Paint centre lines as rails; each stroke first clears the paper below it.
+
+        The cleared area stops 1px short of the rails, or its soft edge would
+        show as a hairline where a stroke continues another one.
+        """
         gap = bundle.pitch - bundle.weight
         for stroke in strokes:
-            self.lines([centre_line(stroke)], "s-paper", bundle.width + 2 * gap)
+            self.lines([centre_line(shortened(stroke, 1.0))], "s-paper", bundle.width + 2 * gap)
             cold = [rail(stroke, o) for i, o in enumerate(bundle.offsets) if i != hot]
             self.lines(cold, "s-ink", bundle.weight)
             if hot is not None:
