@@ -8,7 +8,7 @@ from support import NOW, ROOT, raw, year  # puts scripts/ on the import path
 
 # isort: split
 import plates
-from linework import Bundle, glyph, rail, wave_for
+from linework import Bundle, glyph, rail, shortened, wave_for
 from plates import COMPACT, ICONS, PALETTES, TOOLS, WIDE, compose, craft_plate, name_plate, year_plate
 from telemetry import aggregate
 
@@ -189,6 +189,18 @@ class Lines(unittest.TestCase):
                     self.assertTrue(rail(stroke, offset).startswith("M"))
         with self.assertRaises(ValueError):
             glyph("?", 0, 0, 36, 80, 15)
+
+    def test_no_digit_contains_the_outline_of_another(self) -> None:
+        # An 8 drawn as a zero with a bar inside was read as a zero.
+        def outlines(char: str) -> list[frozenset]:
+            return [frozenset(v[:2] for v in stroke if len(v) == 3) for stroke in glyph(char, 0, 0, 36, 80, 15)]
+
+        zero = outlines("0")[0]
+        for char in "123456789":
+            self.assertNotIn(zero, outlines(char), char)
+
+    def test_cleared_paper_stops_short_of_the_rails(self) -> None:
+        self.assertEqual(shortened([(0, 0), (100, 0, 30), (100, 100)], 1), [(1, 0), (100, 0, 30), (100, 99)])
 
     def test_waves_start_and_end_at_rest(self) -> None:
         for language in ("TypeScript", "Python", "Java", "JavaScript", "Rust", "PLpgSQL", "Other", "Brainfuck"):
