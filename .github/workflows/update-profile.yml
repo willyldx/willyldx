@@ -1,4 +1,4 @@
-name: Update Profile Telemetry
+name: Update profile
 
 on:
   schedule:
@@ -12,55 +12,63 @@ permissions:
   contents: write
 
 concurrency:
-  group: profile-telemetry
+  group: profile-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  generate:
+  draw:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Checkout source
+      - name: Check out
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Run unit tests
+      - name: Test
         run: python3 -m unittest discover -s tests -v
 
-      - name: Generate telemetry SVGs
+      # METRICS_TOKEN is read by this step alone. No third-party action runs in
+      # this workflow, and the script falls back to GITHUB_TOKEN without it.
+      - name: Draw the plates
         env:
-          GITHUB_TOKEN: ${{ secrets.METRICS_TOKEN || secrets.GITHUB_TOKEN }}
+          METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PROFILE_LOGIN: willyldx
           TIMEZONE_OFFSET_HOURS: '1'
         run: python3 scripts/generate_profile.py --out-dir dist
 
-      - name: Generate contribution snake SVGs
-        uses: Platane/snk/svg-only@v3
+      - name: Keep a preview for review
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
         with:
-          github_user_name: willyldx
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          outputs: |
-            dist/snake-dark.svg?palette=github-dark&color_snake=#10b981&color_dots=#161b22,#064e3b,#047857,#059669,#10b981
-            dist/snake-light.svg?palette=github-light&color_snake=#059669&color_dots=#ebedf0,#d1fae5,#6ee7b7,#10b981,#047857
+          name: profile-preview
+          path: dist/*.svg
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Publish SVGs to orphan output branch
+      - name: Publish to the output branch
+        if: github.ref == 'refs/heads/main'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          test -s dist/hero-dark.svg
-          test -s dist/telemetry-dark.svg
-          test -s dist/stack-dark.svg
-          test -s dist/snake-dark.svg
-          TMP_PUB=$(mktemp -d)
-          cp dist/*.svg "$TMP_PUB/"
-          cd "$TMP_PUB"
-          git init -b output
+          for plate in name year craft; do
+            for variant in dark light compact; do
+              test -s "dist/${plate}-${variant}.svg"
+            done
+          done
+          work=$(mktemp -d)
+          cp dist/*.svg "$work/"
+          cd "$work"
+          git init -q -b output
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .
-          git commit -m "chore: refresh profile telemetry SVGs"
+          git commit -q -m "chore: refresh profile plates"
           git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/output
