@@ -8,6 +8,7 @@ import re
 import tempfile
 import unittest
 import urllib.error
+from email.message import Message
 from pathlib import Path
 from unittest import mock
 
@@ -36,23 +37,25 @@ def history(dates: list[str], total: int | None = None, cursor: str | None = Non
 class FakeGitHub:
     """Answers by token: `good` sees everything, `public` only the public query."""
 
-    def __init__(self, login: str = "willyldx", broken_history: bool = False) -> None:
-        self.login, self.broken_history, self.calls = login, broken_history, []
+    def __init__(self, login: str = "willyldx", history_error: TelemetryError | None = None) -> None:
+        self.login, self.history_error, self.calls = login, history_error, []
 
     def __call__(self, token: str, query: str, variables: dict | None = None) -> dict:
         self.calls.append(token)
+        if token == "outage":
+            raise TelemetryError("HTTP 502")
         if query == telemetry.PUBLIC_QUERY and token in ("good", "public"):
             return {"user": account([1, 2, 3])}
         if token != "good":
-            raise TelemetryError("HTTP 401")
+            raise TelemetryError("HTTP 401", refused=True)
         if query == telemetry.VIEWER_QUERY:
             return {"viewer": {**account([4, 5, 6]), "login": self.login}}
-        if self.broken_history:
-            raise TelemetryError("HTTP 502")
         if query == telemetry.HISTORY_QUERY:
             first = {"id": "LEAK_A", **history(["2026-12-31T10:00:00Z"] * 2, total=4, cursor="c1")}
             return {"viewer": {"repositories": {"nodes": [first, {"id": "LEAK_B", "defaultBranchRef": None}, None]}}}
         assert query == telemetry.HISTORY_PAGE_QUERY and variables
+        if self.history_error:
+            raise self.history_error
         return {"node": history(["2026-12-31T11:00:00Z"], cursor="c2" if variables["cursor"] == "c1" else None)}
 
 
@@ -67,12 +70,12 @@ class Fetching(unittest.TestCase):
         self.assertEqual((result["source"], result["commits"], len(result["commit_dates"])), ("viewer", 4, 4))
         self.assertEqual(log, "")
 
-    def test_expired_metrics_token_falls_back_to_the_public_token(self) -> None:
+    def test_refused_metrics_token_falls_back_to_public_data_with_a_warning(self) -> None:
         github = FakeGitHub()
         result, log = self.fetch(github, "expired", "public")
         self.assertEqual(result["source"], "public")
         self.assertEqual(github.calls, ["expired", "public"])
-        self.assertIn("HTTP 401", log)
+        self.assertTrue(log.startswith("::warning "))
 
     def test_missing_metrics_token_uses_public_data(self) -> None:
         self.assertEqual(self.fetch(FakeGitHub(), "", "public")[0]["source"], "public")
@@ -80,14 +83,62 @@ class Fetching(unittest.TestCase):
     def test_token_of_another_account_is_not_drawn(self) -> None:
         self.assertEqual(self.fetch(FakeGitHub(login="github-actions[bot]"), "good", "public")[0]["source"], "public")
 
-    def test_history_failure_keeps_the_private_totals(self) -> None:
-        result, log = self.fetch(FakeGitHub(broken_history=True), "good", "public")
+    def test_refused_history_only_leaves_the_hours_out(self) -> None:
+        refusal = TelemetryError("GraphQL FORBIDDEN", refused=True)
+        result, log = self.fetch(FakeGitHub(history_error=refusal), "good", "public")
         self.assertEqual((result["source"], result["commit_dates"]), ("viewer", []))
-        self.assertIn("HTTP 502", log)
+        self.assertTrue(log.startswith("::warning "))
 
-    def test_total_failure_is_raised(self) -> None:
-        with self.assertRaises(TelemetryError):
-            self.fetch(FakeGitHub(), "expired", "expired-too")
+    def test_an_outage_never_degrades_the_drawing(self) -> None:
+        for github, metrics, public in (
+            (FakeGitHub(), "outage", "public"),
+            (FakeGitHub(history_error=TelemetryError("HTTP 502")), "good", "public"),
+            (FakeGitHub(), "", "outage"),
+            (FakeGitHub(), "expired", "expired-too"),
+            (FakeGitHub(), "expired", ""),
+        ):
+            with self.subTest(metrics=metrics, public=public), self.assertRaises(TelemetryError):
+                self.fetch(github, metrics, public)
+
+
+class Requests(unittest.TestCase):
+    def attempt(self, *replies: object) -> tuple[object, int]:
+        """Feed replies to urlopen in order; return the outcome and the calls made."""
+        with mock.patch("urllib.request.urlopen", side_effect=list(replies)) as urlopen, mock.patch("time.sleep"):
+            try:
+                return telemetry.graphql("token", "query"), urlopen.call_count
+            except TelemetryError as error:
+                return error, urlopen.call_count
+
+    def http(self, code: int, **headers: str) -> urllib.error.HTTPError:
+        message = Message()
+        for key, value in headers.items():
+            message[key.replace("_", "-")] = value
+        error = urllib.error.HTTPError("https://api", code, "", message, io.BytesIO())
+        self.addCleanup(error.close)
+        return error
+
+    def json(self, **payload: object) -> io.BytesIO:
+        return io.BytesIO(json.dumps(payload).encode())
+
+    def test_outages_are_retried(self) -> None:
+        self.assertEqual(self.attempt(self.http(502), TimeoutError(), self.json(data={"ok": 1})), ({"ok": 1}, 3))
+        error, calls = self.attempt(self.http(502), self.http(502), self.http(502))
+        self.assertEqual((str(error), error.refused, calls), ("HTTP 502", False, 3))
+
+    def test_refusals_are_not_retried(self) -> None:
+        for reply in (self.http(401), self.http(403), self.json(errors=[{"type": "FORBIDDEN"}])):
+            error, calls = self.attempt(reply)
+            self.assertEqual((error.refused, calls), (True, 1))
+
+    def test_throttling_is_an_outage(self) -> None:
+        for make in (
+            lambda: self.http(403, Retry_After="60"),
+            lambda: self.http(403, X_RateLimit_Remaining="0"),
+            lambda: self.json(errors=[{"type": "RATE_LIMITED"}]),
+        ):
+            error, calls = self.attempt(make(), make(), make())
+            self.assertEqual((error.refused, calls), (False, 3))
 
 
 class Privacy(unittest.TestCase):
@@ -101,13 +152,17 @@ class Privacy(unittest.TestCase):
             self.assertEqual(len(re.findall(r"\bname\b", query)), query.count("edges { size node { name } }"))
 
     def test_errors_never_quote_the_api(self) -> None:
-        refusal = urllib.error.HTTPError("https://api", 403, "LEAK_ORG", None, io.BytesIO(b"LEAK_REPO"))
-        self.addCleanup(refusal.close)
-        quoted = io.BytesIO(json.dumps({"errors": [{"type": "NOT_FOUND", "message": "LEAK_ORG/LEAK_REPO"}]}).encode())
-        for reply in ({"side_effect": refusal}, {"return_value": quoted}):
-            with mock.patch("urllib.request.urlopen", **reply), self.assertRaises(TelemetryError) as caught:
-                telemetry.graphql("token", "query")
-            self.assertNotIn("LEAK", str(caught.exception))
+        def refuse(*_: object, **__: object) -> None:
+            raise urllib.error.HTTPError("https://api", 403, "LEAK_ORG", Message(), None)
+
+        def quote(*_: object, **__: object) -> io.BytesIO:
+            return io.BytesIO(json.dumps({"errors": [{"type": "ODD", "message": "LEAK_ORG/LEAK_REPO"}]}).encode())
+
+        for reply, expected in ((refuse, "HTTP 403"), (quote, "GraphQL ODD")):
+            with mock.patch("urllib.request.urlopen", reply), mock.patch("time.sleep"):
+                with self.assertRaises(TelemetryError) as caught:
+                    telemetry.graphql("token", "query")
+            self.assertEqual(str(caught.exception), expected)
             self.assertTrue(caught.exception.__suppress_context__ or caught.exception.__context__ is None)
 
     def test_command_writes_and_logs_aggregates_only(self) -> None:

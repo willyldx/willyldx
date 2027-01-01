@@ -40,7 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         raw = fetch(args.login, metrics_token, public_token, now)
     except TelemetryError as error:
-        print(f"GitHub data unavailable ({error}); nothing was drawn", file=sys.stderr)
+        print(f"GitHub data unavailable ({error}); nothing was drawn, the last drawing stays online", file=sys.stderr)
         return 1
 
     stats = aggregate(raw, args.login, args.utc_offset, now)

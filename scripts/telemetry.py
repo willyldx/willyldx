@@ -8,9 +8,11 @@ and HTTP status alone, because API messages can quote a repository.
 
 from __future__ import annotations
 
+import http.client
 import json
 import statistics
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
@@ -21,6 +23,7 @@ from typing import Any
 
 GRAPHQL_ENDPOINT = "https://api.github.com/graphql"
 MAX_HISTORY_PAGES = 40
+RETRY_PAUSES = (2, 6)  # seconds
 NAMED_LANGUAGES = 6
 
 MARKUP_AND_CONFIG = frozenset(
@@ -108,10 +111,18 @@ query ($repoId: ID!, $authorId: ID!, $since: GitTimestamp!, $cursor: String!) {
 
 
 class TelemetryError(RuntimeError):
-    """A request failed. The message is always safe to print in public logs."""
+    """A request failed. The message is always safe to print in public logs.
+
+    `refused` tells a token without access, which public data can stand in for,
+    from an outage, which must stop the run so the last drawing stays online.
+    """
+
+    def __init__(self, message: str, refused: bool = False) -> None:
+        super().__init__(message)
+        self.refused = refused
 
 
-def graphql(token: str, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+def _request(token: str, query: str, variables: dict[str, Any] | None) -> dict[str, Any]:
     request = urllib.request.Request(
         GRAPHQL_ENDPOINT,
         data=json.dumps({"query": query, "variables": variables or {}}).encode("utf-8"),
@@ -126,15 +137,33 @@ def graphql(token: str, query: str, variables: dict[str, Any] | None = None) -> 
         with urllib.request.urlopen(request, timeout=45) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
-        raise TelemetryError(f"HTTP {error.code}") from None
-    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        # GitHub also answers 403 when it throttles a valid token.
+        throttled = bool(
+            error.headers and (error.headers.get("Retry-After") or error.headers.get("X-RateLimit-Remaining") == "0")
+        )
+        raise TelemetryError(f"HTTP {error.code}", refused=error.code in (401, 403) and not throttled) from None
+    except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as error:
         raise TelemetryError(type(error).__name__) from None
     except ValueError:
         raise TelemetryError("unreadable response") from None
     if payload.get("errors") or not payload.get("data"):
-        kinds = sorted({str(e.get("type") or "ERROR") for e in payload.get("errors") or [{}]})
-        raise TelemetryError("GraphQL " + ", ".join(kinds))
+        kinds = {str(e.get("type") or "ERROR") for e in payload.get("errors") or [{}]}
+        raise TelemetryError(
+            "GraphQL " + ", ".join(sorted(kinds)), refused=kinds <= {"FORBIDDEN", "INSUFFICIENT_SCOPES"}
+        )
     return payload["data"]
+
+
+def graphql(token: str, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Run a query, retrying outages but never a refusal."""
+    for pause in RETRY_PAUSES:
+        try:
+            return _request(token, query, variables)
+        except TelemetryError as error:
+            if error.refused:
+                raise
+        time.sleep(pause)
+    return _request(token, query, variables)
 
 
 def _history_of(repository: dict[str, Any] | None) -> dict[str, Any]:
@@ -175,33 +204,43 @@ def fetch_commit_dates(token: str, author_id: str, since: str) -> tuple[int, lis
     return total, dates
 
 
+def _warn(message: str) -> None:
+    """Shown as an annotation on the workflow run, and as plain text elsewhere."""
+    print(f"::warning title=Profile data::{message}", file=sys.stderr)
+
+
 def fetch(login: str, metrics_token: str, public_token: str, now: datetime) -> dict[str, Any]:
-    """Fetch private-inclusive aggregates, or public ones if that is not possible."""
+    """Fetch private-inclusive aggregates, or public ones if the token may not read them.
+
+    An outage raises instead: drawing partial data would replace good numbers
+    with wrong ones.
+    """
     if metrics_token:
         try:
             viewer = graphql(metrics_token, VIEWER_QUERY)["viewer"]
             if str(viewer["login"]).lower() != login.lower():
-                raise TelemetryError("token belongs to another account")
-            raw = {"source": "viewer", "account": viewer, "commits": 0, "commit_dates": []}
+                raise TelemetryError("token belongs to another account", refused=True)
+        except TelemetryError as error:
+            if not error.refused:
+                raise
+            _warn(f"METRICS_TOKEN was refused ({error}); drawing public data only")
+        else:
+            commits, dates = 0, []
             try:
                 since = (now - timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                raw["commits"], raw["commit_dates"] = fetch_commit_dates(metrics_token, viewer["id"], since)
+                commits, dates = fetch_commit_dates(metrics_token, viewer["id"], since)
             except TelemetryError as error:
-                print(f"Commit history unavailable ({error}); hours are left out", file=sys.stderr)
-            return raw
-        except TelemetryError as error:
-            print(f"Private aggregates unavailable ({error}); using public data", file=sys.stderr)
+                if not error.refused:
+                    raise
+                _warn(f"METRICS_TOKEN may not read commit dates ({error}); hours are left out")
+            return {"source": "viewer", "account": viewer, "commits": commits, "commit_dates": dates}
 
-    failure = TelemetryError("no token")
-    for token in dict.fromkeys(t for t in (public_token, metrics_token) if t):
-        try:
-            user = graphql(token, PUBLIC_QUERY, {"login": login})["user"]
-            if user:
-                return {"source": "public", "account": user, "commits": 0, "commit_dates": []}
-            failure = TelemetryError("profile not found")
-        except TelemetryError as error:
-            failure = error
-    raise failure
+    if not public_token:
+        raise TelemetryError("no usable token", refused=True)
+    user = graphql(public_token, PUBLIC_QUERY, {"login": login})["user"]
+    if not user:
+        raise TelemetryError("profile not found")
+    return {"source": "public", "account": user, "commits": 0, "commit_dates": []}
 
 
 @dataclass(frozen=True)
